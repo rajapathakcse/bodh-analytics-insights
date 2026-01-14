@@ -1,0 +1,176 @@
+/*====================================================================================
+ OBJECTIVE
+ -------------------------------------------------------------------------------------
+ 1. Row-level security using Row Access Policies (country-based)
+ 2. Column-level security using Dynamic Data Masking (PII vs NON-PII analysts)
+ 3. Demonstrate separation of duties and role-based data entitlements
+====================================================================================*/
+
+
+/*====================================================================================
+ STEP 1: INITIAL SETUP
+====================================================================================*/
+USE ROLE SYSADMIN;
+
+CREATE OR REPLACE DATABASE SECURITY_DEMO;
+CREATE OR REPLACE SCHEMA SECURITY_DEMO.HR;
+
+
+/*====================================================================================
+ STEP 2: ROLE CREATION
+-------------------------------------------------------------------------------------
+ MASKING_ADMIN   → creates/applies masking policies
+ ANALYST_PII     → allowed to see PII data
+ ANALYST_NPII    → PII always masked
+ SYSADMIN        → full access
+ 
+====================================================================================*/
+USE ROLE SECURITYADMIN;
+CREATE OR REPLACE ROLE MASKING_ADMIN;
+CREATE OR REPLACE ROLE ANALYST_PII;
+CREATE OR REPLACE ROLE ANALYST_NPII;
+
+-- Allow SYSADMIN to manage masking
+GRANT ROLE MASKING_ADMIN TO ROLE SYSADMIN;
+GRANT ROLE ANALYST_NPII to ROLE SYSADMIN;
+GRANT ROLE ANALYST_PII to role SYSADMIN;
+
+
+/*====================================================================================
+ STEP 3: MASKING PRIVILEGES
+====================================================================================*/
+GRANT CREATE MASKING POLICY
+ON SCHEMA SECURITY_DEMO.HR
+TO ROLE MASKING_ADMIN;
+
+GRANT APPLY MASKING POLICY
+ON ACCOUNT
+TO ROLE MASKING_ADMIN;
+
+
+/*====================================================================================
+ STEP 4: CREATE SAMPLE TABLE
+====================================================================================*/
+USE ROLE SYSADMIN;
+
+CREATE OR REPLACE TABLE SECURITY_DEMO.HR.EMPLOYEES (
+    EMP_ID      NUMBER,
+    FIRST_NAME  STRING,
+    LAST_NAME   STRING,
+    EMAIL       STRING,
+    COUNTRY     STRING,
+    SALARY      NUMBER
+);
+
+INSERT INTO SECURITY_DEMO.HR.EMPLOYEES VALUES
+(100,'Steven','King','sking@corp.com','US',120000),
+(101,'Neena','Kochhar','nkochhar@corp.com','US',110000),
+(102,'Lex','De Haan','ldehann@corp.com','UK',100000),
+(103,'Bruce','Ernst','bernst@corp.com','UK',95000),
+(104,'Diana','Lorentz','dlorentz@corp.com','CA',90000);
+
+
+/*====================================================================================
+ STEP 5: CREATE MASKING POLICY (PII-AWARE)
+-------------------------------------------------------------------------------------
+ Logic:
+ - SYSADMIN + ANALYST_PII → unmasked PII
+ - ANALYST_NPII          → masked PII
+====================================================================================*/
+USE ROLE MASKING_ADMIN;
+
+CREATE OR REPLACE MASKING POLICY SECURITY_DEMO.HR.PII_MASK_STRING
+AS (VAL STRING)
+RETURNS STRING ->
+    CASE
+        WHEN CURRENT_ROLE() IN ('SYSADMIN','ANALYST_PII') THEN VAL
+        ELSE '****MASKED****'
+    END;
+
+
+/*====================================================================================
+ STEP 6: APPLY MASKING POLICY TO PII COLUMNS
+====================================================================================*/
+USE ROLE SYSADMIN;
+
+ALTER TABLE SECURITY_DEMO.HR.EMPLOYEES
+MODIFY COLUMN LAST_NAME
+SET MASKING POLICY SECURITY_DEMO.HR.PII_MASK_STRING;
+
+ALTER TABLE SECURITY_DEMO.HR.EMPLOYEES
+MODIFY COLUMN EMAIL
+SET MASKING POLICY SECURITY_DEMO.HR.PII_MASK_STRING;
+
+
+/*====================================================================================
+ STEP 7: CREATE ROW ACCESS POLICY (COUNTRY-BASED)
+-------------------------------------------------------------------------------------
+ Applies equally to both PII and NON-PII analysts
+====================================================================================*/
+CREATE OR REPLACE ROW ACCESS POLICY SECURITY_DEMO.HR.COUNTRY_ROW_POLICY
+AS (COUNTRY_VAL STRING)
+RETURNS BOOLEAN ->
+    CASE
+        WHEN CURRENT_ROLE() = 'SYSADMIN' THEN TRUE
+        WHEN COUNTRY_VAL = 'US' AND CURRENT_ROLE() IN ('ANALYST_PII','ANALYST_NPII') THEN TRUE
+        ELSE FALSE
+    END;
+
+
+/*====================================================================================
+ STEP 8: APPLY ROW ACCESS POLICY
+====================================================================================*/
+ALTER TABLE SECURITY_DEMO.HR.EMPLOYEES
+ADD ROW ACCESS POLICY SECURITY_DEMO.HR.COUNTRY_ROW_POLICY
+ON (COUNTRY);
+
+
+/*====================================================================================
+ STEP 9: GRANT DATA ACCESS
+====================================================================================*/
+GRANT USAGE ON DATABASE SECURITY_DEMO TO ROLE ANALYST_PII;
+GRANT USAGE ON SCHEMA SECURITY_DEMO.HR TO ROLE ANALYST_PII;
+GRANT SELECT ON TABLE SECURITY_DEMO.HR.EMPLOYEES TO ROLE ANALYST_PII;
+
+GRANT USAGE ON DATABASE SECURITY_DEMO TO ROLE ANALYST_NPII;
+GRANT USAGE ON SCHEMA SECURITY_DEMO.HR TO ROLE ANALYST_NPII;
+GRANT SELECT ON TABLE SECURITY_DEMO.HR.EMPLOYEES TO ROLE ANALYST_NPII;
+
+
+/*====================================================================================
+ STEP 10: VALIDATION (ROLE SWITCHING)
+====================================================================================*/
+
+-- SYSADMIN → all rows, PII visible
+USE ROLE SYSADMIN;
+SELECT * FROM SECURITY_DEMO.HR.EMPLOYEES;
+
+-- ANALYST_PII → allowed rows, PII visible
+USE ROLE ANALYST_PII;
+SELECT * FROM SECURITY_DEMO.HR.EMPLOYEES;
+
+-- ANALYST_NPII → allowed rows, PII masked
+USE ROLE ANALYST_NPII;
+SELECT * FROM SECURITY_DEMO.HR.EMPLOYEES;
+
+
+/*====================================================================================
+ STEP 11: AUDIT QUERIES
+====================================================================================*/
+
+-- Masking audit
+SELECT *
+FROM TABLE(
+  INFORMATION_SCHEMA.POLICY_REFERENCES(
+    POLICY_NAME => 'PII_MASK_STRING'
+  )
+);
+
+-- Row access audit
+SELECT *
+FROM TABLE(
+  INFORMATION_SCHEMA.POLICY_REFERENCES(
+    POLICY_NAME => 'COUNTRY_ROW_POLICY'
+  )
+);
+
